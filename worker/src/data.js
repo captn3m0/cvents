@@ -10,7 +10,8 @@ const KEEP_S = 7 * 24 * 3600;
 const SESSION_S = 23 * 3600;
 const PAGE = 1000;
 const MEM_MAX = 64;
-const INDEX_S = 300;
+const INDEX_S = 3600;
+const KV_REWRITE_MS = 24 * HOUR;
 
 const mem = new Map();
 const inflight = new Map();
@@ -160,13 +161,19 @@ async function refresh(entry, prev) {
     const hash = await digest(data);
     const at = Date.now();
     M.refreshContent.inc({ change: !prev?.hash ? "new" : prev.hash === hash ? "same" : "changed" });
-    value = { at, status: "ok", hash, changed: prev?.hash === hash ? prev.changed ?? prev.at : at, data };
+    const same = prev?.hash === hash;
+    value = { at, status: "ok", hash, changed: same ? prev.changed ?? prev.at : at, data };
+    // Unchanged content only rewrites KV once a day; free tier allows 1000 writes/day.
+    value.kvAt = same && prev.kvAt && at - prev.kvAt < KV_REWRITE_MS ? prev.kvAt : at;
   } catch (e) {
     if (!(e instanceof Gone)) throw e;
-    value = { at: Date.now(), status: "gone" };
+    const at = Date.now();
+    value = { at, status: "gone", kvAt: prev?.status === "gone" && prev.kvAt && at - prev.kvAt < KV_REWRITE_MS ? prev.kvAt : at };
   }
   remember(entry.id, value);
-  await Promise.all([cachePut("event", entry.id, value, KEEP_S), kvPut(entry.id, value)]);
+  const skipKv = value.kvAt !== value.at;
+  if (skipKv) M.kvOps.inc({ op: "put", result: "skipped" });
+  await Promise.all([cachePut("event", entry.id, value, KEEP_S), skipKv ? null : kvPut(entry.id, value)]);
   return value;
 }
 
